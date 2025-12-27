@@ -1,0 +1,7 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+COPY minio_init.py .
+RUN pip install --no-cache-dir minio
+
+CMD ["python", "minio_init.py"]

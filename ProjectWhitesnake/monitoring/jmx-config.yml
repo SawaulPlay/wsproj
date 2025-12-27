@@ -1,0 +1,34 @@
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+whitelistObjectNames:
+  - "java.lang:type=Memory"
+  - "kafka.server:type=BrokerTopicMetrics,name=MessagesInPerSec,topic=*"
+  - "kafka.server:type=BrokerTopicMetrics,name=BytesInPerSec,topic=*"
+  - "metrics:name=streaming.totalCompletedBatches,*"
+  - "metrics:name=streaming.lastCompletedBatch_processingDelay,*"
+  - "metrics:name=streaming.lastCompletedBatch_totalDelay,*"
+  - "metrics:name=streaming.totalProcessedRecords,*"
+
+rules:
+  # Spark Streaming Metrics
+  - pattern: 'metrics<name=streaming\.lastCompletedBatch_processingDelay><>(Value):'
+    name: 'spark_streaming_processing_delay_ms'
+    type: GAUGE
+    help: 'Time taken to process the last batch'
+
+  - pattern: 'metrics<name=streaming\.totalCompletedBatches><>(Value):'
+    name: 'spark_streaming_batches_total'
+    type: GAUGE
+    help: 'Total batches processed'
+
+  - pattern: 'metrics<name=streaming\.totalProcessedRecords><>(Value):'
+    name: 'spark_streaming_records_total'
+    type: GAUGE
+    help: 'Total records processed'
+
+  # JVM Memory
+  - pattern: 'java.lang<type=Memory><HeapMemoryUsage>(.+):'
+    name: 'jvm_heap_memory_$1'
+    type: GAUGE
+    labels:
+      type: heap

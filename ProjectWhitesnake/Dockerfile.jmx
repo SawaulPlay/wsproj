@@ -1,0 +1,12 @@
+FROM eclipse-temurin:11-jre-jammy
+
+RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
+
+# Скачиваем JMX Exporter HTTP Server
+RUN mkdir -p /opt/jmx_exporter && \
+    curl -L https://repo1.maven.org/maven2/io/prometheus/jmx/jmx_prometheus_httpserver/0.20.0/jmx_prometheus_httpserver-0.20.0.jar -o /opt/jmx_exporter/jmx_prometheus_httpserver.jar
+
+EXPOSE 5556
+
+# Просто запускаем JAR как приложение
+ENTRYPOINT ["java", "-jar", "/opt/jmx_exporter/jmx_prometheus_httpserver.jar"]

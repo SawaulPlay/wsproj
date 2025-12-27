@@ -1,0 +1,356 @@
+services:
+
+# -------- Zookeeper + Kafka --------
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - app-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_NUM_PARTITIONS: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_JMX_PORT: 9999
+      KAFKA_JMX_HOSTNAME: kafka
+    networks:
+      - app-network
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      - kafka
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - app-network
+
+# -------- Python producer --------
+
+  producer:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: kafka-producer
+    depends_on:
+      - kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: device_events
+    networks:
+      - app-network
+
+# -------- MinIO (локальный S3) --------
+
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks:
+      - app-network
+
+  minio-init:
+    build:
+      context: .
+      dockerfile: Dockerfile.minio-init
+    container_name: minio-init
+    depends_on:
+      - minio
+    networks:
+      - app-network
+
+# -------- Spark Master + Workers (кастомный образ my-spark) --------
+
+  spark-master:
+    build:
+      context: ./spark-image
+      dockerfile: Dockerfile
+    image: my-spark:3.5.3
+    container_name: spark-master
+    command: >
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.master.Master
+      --host spark-master
+      --port 7077
+      --webui-port 8081
+    environment:
+      SPARK_MODE: master
+      SPARK_MASTER_OPTS: >
+        -Dcom.sun.management.jmxremote
+        -Dcom.sun.management.jmxremote.port=7072
+        -Dcom.sun.management.jmxremote.rmi.port=7072
+        -Dcom.sun.management.jmxremote.authenticate=false
+        -Dcom.sun.management.jmxremote.ssl=false
+        -Djava.rmi.server.hostname=spark-master
+      SPARK_DAEMON_JAVA_OPTS: >
+        -Dcom.sun.management.jmxremote.port=7072
+        -Dcom.sun.management.jmxremote.rmi.port=7072
+        -Dcom.sun.management.jmxremote.authenticate=false
+        -Dcom.sun.management.jmxremote.ssl=false
+    ports:
+      - "7077:7077"
+      - "8081:8081"
+      - "7072:7072"
+    depends_on:
+      - kafka
+      - minio
+    restart: unless-stopped
+    volumes:
+      - ./jobs:/opt/jobs
+    networks:
+      - app-network
+
+
+  spark-worker-1:
+    build:
+      context: ./spark-image
+      dockerfile: Dockerfile
+    image: my-spark:3.5.3
+    container_name: spark-worker-1
+    command: >
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+    environment:
+      SPARK_MODE: worker
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_DAEMON_JAVA_OPTS: "-Dcom.sun.management.jmxremote.port=7073 -Dcom.sun.management.jmxremote.rmi.port=7073 -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false"
+    depends_on:
+      - spark-master
+    restart: unless-stopped
+    networks:
+      - app-network
+
+  spark-worker-2:
+    build:
+      context: ./spark-image
+      dockerfile: Dockerfile
+    image: my-spark:3.5.3
+    container_name: spark-worker-2
+    command: >
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+    environment:
+      SPARK_MODE: worker
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_DAEMON_JAVA_OPTS: "-Dcom.sun.management.jmxremote.port=7074 -Dcom.sun.management.jmxremote.rmi.port=7074 -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false"
+    depends_on:
+      - spark-master
+    restart: unless-stopped
+    networks:
+      - app-network
+
+# -------- Streaming consumer (Spark Structured Streaming) --------
+
+  spark-streaming:
+    build:
+      context: ./spark-image
+      dockerfile: Dockerfile
+    image: my-spark:3.5.3
+    container_name: spark-streaming
+    depends_on:
+      - spark-master
+      - kafka
+      - minio
+    restart: unless-stopped
+    volumes:
+      - ./jobs:/opt/jobs
+      - /tmp/spark-logs:/tmp/spark-logs
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_TOPIC: device_events
+
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_ENDPOINT: http://minio:9000
+      S3_OUTPUT_PATH: s3a://device-events/processed/
+      CHECKPOINT_PATH: s3a://device-events/checkpoints/kafka_stream/
+
+      SPARK_JAVA_OPTS: >
+        -Dcom.sun.management.jmxremote
+        -Dcom.sun.management.jmxremote.port=7075
+        -Dcom.sun.management.jmxremote.rmi.port=7075
+        -Dcom.sun.management.jmxremote.authenticate=false
+        -Dcom.sun.management.jmxremote.ssl=false
+        -Djava.rmi.server.hostname=spark-streaming
+        -Xmx2G
+        -Xms512M
+    ports:
+      - "7075:7075"
+      - "4040:4040"
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark-master:7077
+      --deploy-mode client
+      --driver-memory 2G
+      --executor-memory 2G
+      --executor-cores 2
+      --conf spark.ui.prometheus.enabled=true
+      --conf spark.metrics.conf=/opt/spark/conf/metrics.properties
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
+      /opt/jobs/streaming_job.py
+    networks:
+      - app-network
+
+
+# -------- PROMETHEUS (мониторинг метрик) --------
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - kafka
+      - spark-master
+    networks:
+      - app-network
+    restart: unless-stopped
+
+# -------- GRAFANA (визуализация) --------
+  # Экспортер для Кафки
+  kafka-jmx-exporter:
+    build:
+      context: .
+      dockerfile: Dockerfile.jmx
+    image: local-jmx-exporter:latest
+    container_name: kafka-jmx-exporter
+    depends_on:
+      - kafka
+    ports:
+      - "5556:5556"
+    volumes:
+      - ./monitoring/jmx-config.yml:/opt/jmx_exporter/config.yml:ro
+    command: ["5556", "/opt/jmx_exporter/config.yml"]
+    networks:
+      - app-network
+    restart: unless-stopped
+
+
+  spark-master-jmx-exporter:
+    build:
+      context: .
+      dockerfile: Dockerfile.jmx
+    image: local-jmx-exporter:latest
+    container_name: spark-master-jmx-exporter
+    depends_on:
+      - spark-master
+    ports:
+      - "5557:5557"
+    volumes:
+      - ./monitoring/jmx-config.yml:/opt/jmx_exporter/config.yml:ro
+    command: ["5557", "/opt/jmx_exporter/config.yml"]
+    networks:
+      - app-network
+    restart: unless-stopped
+
+
+  spark-streaming-jmx-exporter:
+    build:
+      context: .
+      dockerfile: Dockerfile.jmx
+    image: local-jmx-exporter:latest
+    container_name: spark-streaming-jmx-exporter
+    depends_on:
+      - spark-streaming
+    ports:
+      - "5558:5558"
+    volumes:
+      - ./monitoring/jmx-config.yml:/opt/jmx_exporter/config.yml:ro
+    command: ["5558", "/opt/jmx_exporter/config.yml"]
+    networks:
+      - app-network
+    restart: unless-stopped
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_USER: admin
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana-provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana-provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    networks:
+      - app-network
+    restart: unless-stopped
+
+# -------- CUSTOM METRICS EXPORTER (Python) --------
+
+  metrics-exporter:
+    build:
+      context: ./monitoring/exporter
+      dockerfile: Dockerfile
+    container_name: metrics-exporter
+    depends_on:
+      - kafka
+      - prometheus
+    ports:
+      - "8000:8000"
+    environment:
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_CONSUMER_GROUP: monitoring-group
+      SPARK_MASTER_URL: http://spark-master:8081
+    networks:
+      - app-network
+    restart: unless-stopped
+
+volumes:
+  minio_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  app-network:
+    driver: bridge
